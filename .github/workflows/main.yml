@@ -1,41 +1,52 @@
 name: Build APK
+run-name: Build ${{ inputs.id }}
 
+# Only runs when the Cloudflare page triggers it. Nothing builds on push.
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
+      id:
+        description: "Build id (created by the web page)"
+        required: true
+        type: string
       with_rust:
         description: "Build native Rust Watch backend (slower)"
         type: boolean
         default: false
 
-env:
-  # Folder that contains settings.gradle (use "." if it is the repo root)
-  PROJECT_DIR: "."
-  CF_PAGES_PROJECT: "dibrowser-apk"   # Cloudflare Pages project name
-  CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+permissions:
+  contents: write
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ID: ${{ inputs.id }}
     steps:
-      - uses: actions/checkout@v4
-
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      # ubuntu-latest already ships the Android SDK; just accept the licenses so
-      # Gradle can download any platform/build-tools it needs.
       - name: Accept Android SDK licenses
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
 
-      - uses: gradle/actions/setup-gradle@v4
+      - name: Download uploaded project
+        run: |
+          [[ "$ID" =~ ^[a-f0-9]{12}$ ]] || { echo "Bad id"; exit 1; }
+          gh release download "build-$ID" -p project.zip -R "$GITHUB_REPOSITORY"
+          mkdir work && unzip -q project.zip -d work
+          SET="$(find work -maxdepth 4 \( -name settings.gradle -o -name settings.gradle.kts \) -not -path '*/build/*' | awk -F/ '{print NF" "$0}' | sort -n | head -n1 | cut -d' ' -f2-)"
+          [ -n "$SET" ] || { echo "No settings.gradle found inside the zip"; exit 1; }
+          echo "PROJECT_DIR=$(dirname "$SET")" >> "$GITHUB_ENV"
+          echo "Gradle project: $(dirname "$SET")"
 
-      # ---- Optional Rust + NDK (only when requested) ----
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
       - name: Install Rust toolchain
         if: ${{ inputs.with_rust }}
         uses: dtolnay/rust-toolchain@stable
@@ -45,7 +56,7 @@ jobs:
       - name: Install NDK + cargo-ndk
         if: ${{ inputs.with_rust }}
         run: |
-          sdkmanager "ndk;27.2.12479018"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
           cargo install cargo-ndk --locked
@@ -63,29 +74,11 @@ jobs:
             gradle assembleDebug --no-daemon --console=plain $EXTRA
           fi
 
-      - name: Collect APK
+      - name: Publish APK to the release
         run: |
-          mkdir -p dist
           APK="$(find "$PROJECT_DIR" -path '*/build/outputs/apk/*' -name '*.apk' | head -n1)"
           [ -n "$APK" ] || { echo "No APK found"; exit 1; }
-          cp "$APK" dist/app-debug.apk
-          cat > dist/index.html <<'HTML'
-          <!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-          <title>Download APK</title>
-          <body style="font-family:sans-serif;text-align:center;padding:3rem">
-          <h1>Latest build</h1><p><a href="app-debug.apk" download>Download app-debug.apk</a></p></body>
-          HTML
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: app-debug
-          path: dist/app-debug.apk
-
-      # ---- Free hosting on Cloudflare Pages (runs only if the secret is set) ----
-      - name: Deploy to Cloudflare Pages
-        if: ${{ env.CF_TOKEN != '' }}
-        uses: cloudflare/wrangler-action@v3
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages deploy dist --project-name=${{ env.CF_PAGES_PROJECT }} --branch=main
+          cp "$APK" app-debug.apk
+          gh release upload "build-$ID" app-debug.apk --clobber -R "$GITHUB_REPOSITORY"
+          gh release delete-asset "build-$ID" project.zip -y -R "$GITHUB_REPOSITORY" || true
+          
